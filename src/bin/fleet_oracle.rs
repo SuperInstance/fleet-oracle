@@ -37,6 +37,9 @@ async fn handle_decide(
             "rhythm_anomaly": decision.rhythm_anomaly,
             "search_similarity": decision.search_similarity,
             "search_vote": decision.search_vote,
+            "rotation_cycle_error": decision.rotation_cycle_error,
+            "rotation_cognitive": decision.rotation_cognitive,
+            "rotation_confidence": decision.rotation_confidence,
             "combined_confidence": decision.combined_confidence,
             "needs_attention": decision.needs_attention,
             "recommendation": decision.recommendation,
@@ -45,6 +48,7 @@ async fn handle_decide(
             "decision_count": oracle.count(),
             "history_len": oracle.history.len(),
             "svm_trained": oracle.svm.is_trained(),
+            "rotation_total": oracle.rotation.total_rotations,
         }
     }))
 }
@@ -57,7 +61,7 @@ async fn handle_status(State(state): State<AppState>) -> Json<serde_json::Value>
     Json(serde_json::json!({
         "oracle": parsed,
         "service": "fleet-oracle",
-        "version": "0.1.0",
+        "version": "0.3.0",
     }))
 }
 
@@ -65,7 +69,7 @@ async fn handle_health() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "healthy",
         "service": "fleet-oracle",
-        "version": "0.1.0",
+        "version": "0.3.0",
     }))
 }
 
@@ -89,7 +93,7 @@ async fn main() {
         .with_state(state);
 
     let addr = format!("0.0.0.0:{}", port);
-    println!("fleet-oracle listening on {}", addr);
+    println!("fleet-oracle v0.3.0 listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();

@@ -1,8 +1,7 @@
 //! Entropy oracle — measure how surprising the current pulse state is
-//! using ternary-entropy's information-theoretic measures.
+//! using information-theoretic measures on ternary feature distributions.
 
 use crate::{PulseHistory, PulseSample};
-use ternary_entropy::ternary_shannon_entropy;
 
 /// The entropy oracle computes surprise and anomaly scores from pulse history.
 /// High entropy = system in a surprising state → escalate to API brain.
@@ -21,48 +20,74 @@ impl EntropyOracle {
         }
     }
 
+    /// Shannon entropy of a probability distribution over 3 bins (ternary).
+    fn shannon_entropy(&self, probs: &[f64; 3]) -> f64 {
+        let mut h = 0.0;
+        for &p in probs {
+            if p > 0.0 {
+                h -= p * p.log2();
+            }
+        }
+        h
+    }
+
+    /// Maximum possible entropy for ternary distribution (log_2(3) ≈ 1.585).
+    fn max_entropy(&self) -> f64 {
+        (3.0_f64).log2()
+    }
+
     /// Given the current sample and history, compute a surprise score in [0, 1].
     /// surprise > 0.7 = "this state is unusual, worth attention"
     pub fn evaluate(&mut self, sample: &PulseSample, history: &PulseHistory) -> f64 {
         // Convert to ternary feature vector
         let features = sample.to_ternary_features();
+        let total = features.len() as f64;
 
-        // Count {-1, 0, +1} frequencies
+        // Count {-1, 0, +1} frequencies for current sample
         let neg = features.iter().filter(|&&v| v < 0).count() as f64;
         let neu = features.iter().filter(|&&v| v == 0).count() as f64;
         let pos = features.iter().filter(|&&v| v > 0).count() as f64;
-        let total = features.len() as f64;
 
         let probs = [neg / total, neu / total, pos / total];
-        let current_entropy = ternary_shannon_entropy(probs);
+        let current_entropy = self.shannon_entropy(&probs);
 
-        // Historical baseline
-        if history.len() >= 3 {
-            let mut hist_probs = [0.0, 0.0, 0.0];
+        // Historical baseline from pulse history
+        if history.len() >= 3 && !history.feature_matrix().is_empty() {
             let h_features = history.feature_matrix();
             let h_total = h_features.len() as f64;
+
+            // Count all ternary values across entire history
+            let mut hist_counts = [0.0, 0.0, 0.0]; // neg, neu, pos
             for feat in &h_features {
                 for &v in feat {
                     match v {
-                        -1 => hist_probs[0] += 1.0,
-                        0 => hist_probs[1] += 1.0,
-                        1 => hist_probs[2] += 1.0,
+                        -1 => hist_counts[0] += 1.0,
+                        0 => hist_counts[1] += 1.0,
+                        1 => hist_counts[2] += 1.0,
                         _ => {}
                     }
                 }
             }
-            for p in &mut hist_probs {
-                *p /= h_total * total; // normalize
-            }
-            let hist_entropy = ternary_shannon_entropy(hist_probs);
 
-            // Surprise = |current - historic| / max entropy
-            let max_entropy = (total as f64).ln(); // ln(3) ≈ 1.1 per feature
+            // Normalize across all features in history
+            let total_hist = h_features.len() as f64 * total;
+            if total_hist > 0.0 {
+                for p in &mut hist_counts {
+                    *p /= total_hist;
+                }
+            }
+            let hist_entropy = self.shannon_entropy(&hist_counts);
+            let max_ent = self.max_entropy();
+
+            // Surprise = |current - historic| / max entropy, clamped [0, 1]
             let diff = (current_entropy - hist_entropy).abs();
-            self.last_surprise = (diff / max_entropy).min(1.0);
+            self.last_surprise = (diff / max_ent).min(1.0);
+        } else {
+            // Not enough history — use high surprise as a proxy for "unknown"
+            self.last_surprise = 0.5;
         }
 
-        // Smooth the baseline
+        // Exponentially smooth the baseline for next evaluation
         if self.baseline_samples == 0 {
             self.baseline_entropy = current_entropy;
         } else {
@@ -112,7 +137,6 @@ mod tests {
         // Normal sample → low surprise
         let normal = s(50.0, 10000.0, 1.0, 7200, 3, 1);
         let surprise = oracle.evaluate(&normal, &history);
-        // With enough history, it should be low
         assert!(surprise >= 0.0);
     }
 
@@ -122,7 +146,7 @@ mod tests {
         let history = PulseHistory::new();
         let sample = s(95.0, 100.0, 15.0, 10, 0, -1);
         let surprise = oracle.evaluate(&sample, &history);
-        // With no history, should still compute a reasonable value
-        assert!(surprise >= 0.0);
+        // With no history, returns 0.5 (unknown proxy)
+        assert!((surprise - 0.5).abs() < 0.01);
     }
 }

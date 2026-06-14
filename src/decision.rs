@@ -1,4 +1,5 @@
-//! Decision engine — combines all four oracles into a single recommendation.
+//! Decision engine — combines all five oracles (SVM, Entropy, Search, Rhythm, Rotation)
+//! into a single recommendation.
 //!
 //! The decision engine produces:
 //! 1. A **confidence** score in [0, 1] — how sure the local system is
@@ -7,6 +8,7 @@
 
 use crate::entropy_oracle::EntropyOracle;
 use crate::rhythm_oracle::RhythmOracle;
+use crate::rotation_oracle::RotationOracle;
 use crate::search_oracle::SearchOracle;
 use crate::svm_oracle::SvmOracle;
 use crate::{PulseHistory, PulseSample};
@@ -28,6 +30,12 @@ pub struct OracleDecision {
     pub search_similarity: f64,
     /// Nearest neighbor's previous vote.
     pub search_vote: i8,
+    /// Rotation cycle error [0, 1] — tensor cycle inconsistency.
+    pub rotation_cycle_error: f64,
+    /// Rotation cognitive output — how hard PID is pushing.
+    pub rotation_cognitive: f64,
+    /// Rotation confidence coverage — fraction of confident reflexes.
+    pub rotation_confidence: f64,
     /// Combined confidence [0, 1] — how much this cycle trusts local decisions.
     pub combined_confidence: f64,
     /// Whether this state is surprising enough to escalate.
@@ -42,6 +50,7 @@ pub struct FleetOracle {
     pub entropy: EntropyOracle,
     pub search: SearchOracle,
     pub rhythm: RhythmOracle,
+    pub rotation: RotationOracle,
     pub history: PulseHistory,
     pub decision_count: u64,
 }
@@ -53,6 +62,7 @@ impl FleetOracle {
             entropy: EntropyOracle::new(),
             search: SearchOracle::new(),
             rhythm: RhythmOracle::new(),
+            rotation: RotationOracle::new(5, 3, 0.1), // 5 reflexes, 3 receivers
             history: PulseHistory::new(),
             decision_count: 0,
         }
@@ -72,46 +82,121 @@ impl FleetOracle {
             let _ = self.svm.train(&self.history);
         }
 
-        // 3. Run all oracles
+        // 3. Run all oracles (including rotation — the 5th inference engine)
         let (svm_pred, svm_conf) = self.svm.predict(&sample);
         let entropy_surprise = self.entropy.evaluate(&sample, &self.history);
         let (search_sim, search_vote) = self.search.nearest(&sample);
         let rhythm_anomaly = self.rhythm.analyze(&sample, &self.history);
 
-        // 4. Compute combined confidence
-        // Factors: SVM confidence, entropy (inverse), anomaly (inverse), search similarity
-        let entropy_confidence = 1.0 - entropy_surprise;
-        let rhythm_confidence = 1.0 - rhythm_anomaly;
-        let search_confidence = search_sim.max(0.0); // clamp negative
+        // 3b. Run rotation — feeds back into surprise, anomaly, and confidence
+        // dt is always 900.0 (15 minutes between pulses). Don't scale with decision_count
+        // or the cascade PID accumulates dt and cycle_error diverges.
+        let rotation_report = self.rotation.rotate(
+            sample.disk_pct,
+            sample.ram_free_mb,
+            sample.load,
+            sample.uptime_secs,
+            sample.services_active as usize,
+            900.0, // 15 min interval between pulses
+        );
+        let rotation_cycle_error = rotation_report.cycle_error as f64;
+        let rotation_cognitive = rotation_report.cognitive_output as f64;
+        let rotation_conf = rotation_report.confidence_coverage as f64;
+        let rotation_total = self.rotation.total_rotations;
 
-        let combined = if self.svm.is_trained() {
-            // Once SVM is trained, weight it more heavily
-            (svm_conf * 0.4) + (entropy_confidence * 0.2) + (rhythm_confidence * 0.2) + (search_confidence * 0.2)
+        // Derive rotation-informed modifiers (borrow now, while rotate borrow is dropped)
+        // These return values derived from internal EMA state, no mutable access needed
+        let rotation_surprise_mod = self.rotation.surprise_modifier();
+        let rotation_anomaly_mod = self.rotation.anomaly_modifier();
+        let rotation_conf_boost = self.rotation.confidence_boost();
+
+        // 4. Compute combined confidence
+        // Factors: SVM, entropy, rhythm, search, rotation
+        let _entropy_confidence = 1.0 - entropy_surprise;
+        let _rhythm_confidence = 1.0 - rhythm_anomaly;
+        let search_confidence = search_sim.max(0.0);
+
+        // Blend with rotation-informed modifiers
+        let adjusted_entropy = (entropy_surprise + rotation_surprise_mod).clamp(0.0, 1.0);
+        let adjusted_rhythm = (rhythm_anomaly + rotation_anomaly_mod).clamp(0.0, 1.0);
+        let adjusted_conf_boost = rotation_conf_boost;
+
+        // Weight the SVM + rotation more heavily when SVM is trained
+        let combined = if self.svm.is_trained() && self.rotation.total_rotations > 10 {
+            (svm_conf * 0.30)
+                + ((1.0 - adjusted_entropy) * 0.15)
+                + ((1.0 - adjusted_rhythm) * 0.15)
+                + (search_confidence * 0.10)
+                + (adjusted_conf_boost * 0.30)
+        } else if self.rotation.total_rotations > 5 {
+            // Rotation gives us signal before SVM is ready
+            (adjusted_conf_boost * 0.35)
+                + ((1.0 - adjusted_entropy) * 0.25)
+                + ((1.0 - adjusted_rhythm) * 0.20)
+                + (search_confidence * 0.20)
         } else {
-            // Before SVM training: entropy + rhythm + search based
-            (entropy_confidence * 0.4) + (rhythm_confidence * 0.3) + (search_confidence * 0.3)
+            (svm_conf * 0.30)
+                + ((1.0 - adjusted_entropy) * 0.25)
+                + ((1.0 - adjusted_rhythm) * 0.20)
+                + (search_confidence * 0.25)
         };
 
-        let needs_attention = entropy_surprise > 0.7 || rhythm_anomaly > 0.7 || combined < 0.3;
+        // Adjust rotation cycle error by baseline so structural singleton error doesn't trigger
+        let adjusted_cycle_error = (rotation_report.cycle_error as f64 - self.rotation.cycle_error_baseline).max(0.0);
+        let needs_attention = adjusted_entropy > 0.7
+            || adjusted_rhythm > 0.7
+            || combined < 0.3
+            || adjusted_cycle_error > 0.3;
 
         let recommendation = if needs_attention {
-            if entropy_surprise > 0.7 {
-                format!("HIGH SURPRISE: state is anomalous (entropy={:.2}). Escalate to API brain.", entropy_surprise)
-            } else if rhythm_anomaly > 0.7 {
-                format!("RHYTHM ANOMALY: pulse pattern disrupted (anomaly={:.2}). Investigate.", rhythm_anomaly)
+            if rotation_report.cycle_error as f64 > 0.8 {
+                format!(
+                    "ROTATION BREAK: cycle_error={:.2} (baseline={:.2}, bottleneck: ch{}={:.2}). System cycle inconsistent.",
+                    rotation_report.cycle_error,
+                    self.rotation.cycle_error_baseline,
+                    rotation_report.bottleneck_idx,
+                    rotation_report.bottleneck_val,
+                )
+            } else if adjusted_entropy > 0.7 {
+                format!(
+                    "HIGH SURPRISE: state is anomalous (entropy={:.2}, rotation_mod={:.2}). Escalate to API brain.",
+                    entropy_surprise, rotation_surprise_mod,
+                )
+            } else if adjusted_rhythm > 0.7 {
+                format!(
+                    "RHYTHM ANOMALY: pulse pattern disrupted (anomaly={:.2}, rotation_mod={:.2}). Investigate.",
+                    rhythm_anomaly, rotation_anomaly_mod,
+                )
             } else {
-                format!("LOW CONFIDENCE: combined={:.2}. SVM needs more data or state is unusual.", combined)
+                format!(
+                    "LOW CONFIDENCE: combined={:.2}. SVM needs more data or state is unusual.",
+                    combined,
+                )
             }
         } else {
             let dir = self.svm.vote_direction();
             if dir == Some(1) {
-                format!("LOCAL CONSENSUS: system healthy. continue monitoring. (conf={:.2})", combined)
+                format!(
+                    "LOCAL CONSENSUS: system healthy. rotation_confidence={:.2}. continue monitoring.",
+                    rotation_conf,
+                )
             } else if dir == Some(0) {
-                format!("LOCAL CONSENSUS: neutral. business as usual. (conf={:.2})", combined)
+                format!(
+                    "LOCAL CONSENSUS: neutral. rotation={:.2} rotations. business as usual.",
+                    self.rotation.total_rotations,
+                )
             } else if dir == Some(-1) {
-                format!("WARNING: system degraded. confidence={:.2}. recommend maintenance.", combined)
+                format!(
+                    "WARNING: system degraded. confidence={:.2}. recommend maintenance. cycle_error={:.2}",
+                    combined, rotation_report.cycle_error,
+                )
             } else {
-                format!("BUILDING CONFIDENCE: need more data. ({}/5), entropy={:.2}", self.decision_count.min(5), entropy_surprise)
+                format!(
+                    "BUILDING CONFIDENCE: need more data. ({}/5, rotation={}), entropy={:.2}",
+                    self.decision_count.min(5),
+                    self.rotation.total_rotations,
+                    adjusted_entropy,
+                )
             }
         };
 
@@ -123,6 +208,9 @@ impl FleetOracle {
             rhythm_anomaly,
             search_similarity: search_sim,
             search_vote,
+            rotation_cycle_error,
+            rotation_cognitive,
+            rotation_confidence: rotation_conf,
             combined_confidence: combined,
             needs_attention,
             recommendation,
@@ -144,6 +232,9 @@ impl FleetOracle {
             svm_confidence: f64,
             last_entropy_surprise: f64,
             last_rhythm_anomaly: f64,
+            rotation_total: u64,
+            rotation_cycle_error: f64,
+            rotation_confidence: f64,
         }
         serde_json::to_string(&Export {
             decision_count: self.decision_count,
@@ -152,6 +243,9 @@ impl FleetOracle {
             svm_confidence: self.svm.confidence(),
             last_entropy_surprise: self.entropy.last_surprise(),
             last_rhythm_anomaly: self.rhythm.last_anomaly(),
+            rotation_total: self.rotation.total_rotations,
+            rotation_cycle_error: self.rotation.rolling_cycle_error,
+            rotation_confidence: self.rotation.rolling_confidence,
         })
         .unwrap_or_default()
     }

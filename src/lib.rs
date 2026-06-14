@@ -19,6 +19,7 @@ pub mod svm_oracle;
 pub mod entropy_oracle;
 pub mod search_oracle;
 pub mod rhythm_oracle;
+pub mod rotation_oracle;
 pub mod decision;
 
 /// A single pulse data point — the input to the oracle.
